@@ -888,6 +888,196 @@ def connected_components_from_selected_bins(
     return component_table, component_summary
 
 
+def void_bins_from_bin_counts(
+    binning_output,
+    grid_meta,
+    threshold=0,
+    count_col="n_total",
+    connectivity=4,
+    min_component_size=1,
+    return_mask=False,
+    return_labeled_mask=False,
+):
+    """
+    Find contiguous bins that are empty or unusually sparse in transcript counts.
+
+    Parameters
+    ----------
+    binning_output : dict
+        Output of ``bin_transcripts(..., return_cells=True)``.
+        Must contain a ``bin_counts`` table indexed by ``bin_id`` with a count
+        column such as ``n_total``.
+    grid_meta : dict
+        Grid metadata returned by ``bin_transcripts``. Must contain ``width`` and
+        ``height``.
+    threshold : int, float, or str, default 0
+        Max count allowed for a bin to count as part of a void. A string like
+        ``"p10"`` is interpreted as the 10th percentile across bin counts.
+    count_col : str, default "n_total"
+        Column in ``bin_counts`` containing transcript count per bin.
+    connectivity : {4, 8}, default 4
+        Adjacency rule used when identifying connected void regions.
+    min_component_size : int, default 1
+        Minimum number of bins in a connected void to keep.
+    return_mask : bool, default False
+        If ``True``, return the full ``(height, width)`` boolean void mask.
+    return_labeled_mask : bool, default False
+        If ``True``, return the labeled connected-component mask for voids.
+
+    Returns
+    -------
+    selected_bin_ids : np.ndarray[int64]
+        Bins in void regions.
+    void_mask : np.ndarray[bool], optional
+        Full-grid boolean mask when ``return_mask=True``.
+    threshold_value : float
+        Numeric threshold used.
+    labeled_mask : np.ndarray[int32], optional
+        Connected-component labels for voids when ``return_labeled_mask=True``.
+    """
+    if binning_output is None:
+        raise ValueError("binning_output must not be None")
+    if "bin_counts" not in binning_output:
+        raise ValueError(
+            "binning_output must contain a 'bin_counts' DataFrame. "
+            "Pass the output of bin_transcripts(..., return_cells=True)."
+        )
+
+    counts = binning_output["bin_counts"].copy()
+    if count_col not in counts.columns:
+        raise ValueError(f"bin_counts does not contain column '{count_col}'")
+
+    width = int(grid_meta["width"])
+    height = int(grid_meta["height"])
+    n_bins = width * height
+
+    bin_ids = np.asarray(counts.index.to_numpy(), dtype=np.int64)
+    values = np.asarray(counts[count_col].to_numpy(dtype=np.float64), dtype=np.float64)
+
+    full_counts = np.zeros(n_bins, dtype=np.float64)
+    if bin_ids.size:
+        valid = (bin_ids >= 0) & (bin_ids < n_bins)
+        full_counts[bin_ids[valid]] = values[valid]
+
+    if isinstance(threshold, str) and threshold.startswith("p"):
+        q = float(threshold[1:])
+        threshold_value = float(np.nanpercentile(full_counts, q))
+    else:
+        threshold_value = float(threshold)
+
+    void_mask = full_counts <= threshold_value
+    selected_bin_ids = np.nonzero(void_mask)[0].astype(np.int64)
+
+    if min_component_size > 1:
+        component_table, _, _ = connected_components_from_selected_bins(
+            selected_bin_ids,
+            grid_meta=grid_meta,
+            connectivity=connectivity,
+            return_labeled_mask=False,
+        )
+        keep = component_table["component_n_bins"] >= int(min_component_size)
+        selected_bin_ids = component_table.index[keep].to_numpy(dtype=np.int64)
+        void_mask = np.zeros((height, width), dtype=bool)
+        if selected_bin_ids.size:
+            ys = selected_bin_ids // width
+            xs = selected_bin_ids % width
+            void_mask[ys, xs] = True
+
+    if return_mask or return_labeled_mask:
+        void_mask_full = np.zeros((height, width), dtype=bool)
+        if selected_bin_ids.size:
+            ys = selected_bin_ids // width
+            xs = selected_bin_ids % width
+            void_mask_full[ys, xs] = True
+        outputs = [selected_bin_ids, void_mask_full, threshold_value]
+        if return_labeled_mask:
+            labeled_mask = np.zeros((height, width), dtype=np.int32)
+            if selected_bin_ids.size:
+                labeled_mask = connected_components_from_selected_bins(
+                    selected_bin_ids,
+                    grid_meta=grid_meta,
+                    connectivity=connectivity,
+                    return_labeled_mask=True,
+                )[-1]
+            outputs.append(labeled_mask)
+        if return_mask:
+            return tuple(outputs[:3]) if not return_labeled_mask else tuple(outputs)
+        return tuple(outputs[:3]) if not return_labeled_mask else tuple(outputs)
+
+    return selected_bin_ids, threshold_value
+
+
+def void_components_from_bin_counts(
+    binning_output,
+    grid_meta,
+    threshold=0,
+    count_col="n_total",
+    connectivity=4,
+    min_component_size=1,
+    return_labeled_mask=False,
+):
+    """
+    Quantify contiguous low-count / empty bins (voids) in a transcript grid.
+
+    This is a convenience wrapper around ``void_bins_from_bin_counts`` and
+    ``connected_components_from_selected_bins``. It returns per-void summaries
+    suitable for downstream analysis of spatial void size and shape.
+
+    Returns
+    -------
+    result : dict
+        Keys include:
+        - ``threshold``: numeric threshold used
+        - ``n_void_bins``: total number of bins in void regions
+        - ``n_void_components``: number of connected voids
+        - ``component_table``: per-bin component labels
+        - ``component_summary``: per-void geometric summaries
+        - ``void_mask``: full-grid boolean mask of void bins
+        - ``labeled_mask``: full-grid component labels (optional)
+    """
+    selected_bin_ids, threshold_value = void_bins_from_bin_counts(
+        binning_output=binning_output,
+        grid_meta=grid_meta,
+        threshold=threshold,
+        count_col=count_col,
+        connectivity=connectivity,
+        min_component_size=min_component_size,
+    )
+
+    component_table, component_summary = connected_components_from_selected_bins(
+        selected_bin_ids,
+        grid_meta=grid_meta,
+        connectivity=connectivity,
+        return_labeled_mask=False,
+    )
+
+    void_mask = np.zeros((int(grid_meta["height"]), int(grid_meta["width"])), dtype=bool)
+    if selected_bin_ids.size:
+        ys = selected_bin_ids // int(grid_meta["width"])
+        xs = selected_bin_ids % int(grid_meta["width"])
+        void_mask[ys, xs] = True
+
+    result = {
+        "threshold": float(threshold_value),
+        "n_void_bins": int(selected_bin_ids.size),
+        "n_void_components": int(len(component_summary)),
+        "component_table": component_table,
+        "component_summary": component_summary,
+        "void_mask": void_mask,
+    }
+
+    if return_labeled_mask:
+        _, _, labeled_mask = connected_components_from_selected_bins(
+            selected_bin_ids,
+            grid_meta=grid_meta,
+            connectivity=connectivity,
+            return_labeled_mask=True,
+        )
+        result["labeled_mask"] = labeled_mask
+
+    return result
+
+
 def cells_in_selected_bins(
     selected_bin_ids,
     cells_by_bin,
