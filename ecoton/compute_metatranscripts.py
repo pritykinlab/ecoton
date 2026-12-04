@@ -1,3 +1,5 @@
+import warnings
+
 import pandas as pd
 from joblib import Parallel, delayed
 import numpy as np
@@ -26,8 +28,11 @@ def prepare_transcripts(mytranscripts,
                         ):
     """Preprocess transcripts and return a preparation object (dict).
 
-    Returned dict contains keys: 'params', 'filtered_transcripts', 'genes',
-    'gene_name', 'x_coord', 'y_coord'.
+    Returned dict contains keys: 'params', 'transcripts', 'genes', 'gene_name',
+    'x_coord', 'y_coord'. The transcript table retains the mode's quality and
+    predesigned-gene filters, before gene-count filtering. Its boolean
+    'metatranscript_gene' column identifies rows that pass the gene filter.
+    The cosmx_prefiltered input is assumed to be already filtered.
     """
     gene_name = None
     x_coord = None
@@ -50,23 +55,18 @@ def prepare_transcripts(mytranscripts,
             nofilter = False
 
         # Quality filter
-        hq_transcripts = df[df['qv'] >= 20.0]
-        hq_transcripts = hq_transcripts[hq_transcripts['codeword_category'] == 'predesigned_gene']
+        hq_transcripts = df.loc[
+            (df['qv'] >= 20.0) & (df['codeword_category'] == 'predesigned_gene')
+        ].copy()
 
         num_transcripts = hq_transcripts.shape[0]
         max_transcripts = num_transcripts / transcript_threshold_factor
 
         gene_counts = hq_transcripts['feature_name'].astype('category').value_counts()
         valid_genes = gene_counts[(gene_counts >= min_transcripts) & (gene_counts < max_transcripts)].index
-        if nofilter:
-            valid_genes = gene_counts.index
-
-        filtered_df = hq_transcripts[hq_transcripts['feature_name'].isin(valid_genes)]
-        if nofilter:
-            filtered_df = hq_transcripts
-
-        genes = list(filtered_df['feature_name'].astype('category').unique())
-        sub_transcripts = filtered_df
+        hq_transcripts['metatranscript_gene'] = (
+            True if nofilter else hq_transcripts[gene_name].isin(valid_genes)
+        )
 
     elif mode == 'xenium':
         print(f"Mode: {mode}")
@@ -83,23 +83,18 @@ def prepare_transcripts(mytranscripts,
 
         df = bytes_to_str(df)
         df['codeword_category'] = df['feature_name'].apply(is_real_gene)
-        hq_transcripts = df[df['qv'] >= 20.0]
-        hq_transcripts = hq_transcripts[hq_transcripts['codeword_category'] == 'predesigned_gene']
+        hq_transcripts = df.loc[
+            (df['qv'] >= 20.0) & (df['codeword_category'] == 'predesigned_gene')
+        ].copy()
 
         num_transcripts = hq_transcripts.shape[0]
         max_transcripts = num_transcripts / transcript_threshold_factor
 
         gene_counts = hq_transcripts['feature_name'].astype('category').value_counts()
         valid_genes = gene_counts[(gene_counts >= min_transcripts) & (gene_counts < max_transcripts)].index
-        if nofilter:
-            valid_genes = gene_counts.index
-
-        filtered_df = hq_transcripts[hq_transcripts['feature_name'].isin(valid_genes)]
-        if nofilter:
-            filtered_df = hq_transcripts
-
-        genes = list(filtered_df['feature_name'].astype('category').unique())
-        sub_transcripts = filtered_df
+        hq_transcripts['metatranscript_gene'] = (
+            True if nofilter else hq_transcripts[gene_name].isin(valid_genes)
+        )
 
     elif mode == 'merfish':
         print(f"Mode: {mode}")
@@ -115,11 +110,8 @@ def prepare_transcripts(mytranscripts,
             nofilter = False
 
         df['codeword_category'] = df['gene'].apply(is_real_gene)
-        hq_transcripts = df
-        hq_transcripts = hq_transcripts[hq_transcripts['codeword_category'] == 'predesigned_gene']
-        filtered_df = hq_transcripts
-        genes = list(filtered_df['gene'].astype('category').unique())
-        sub_transcripts = filtered_df
+        hq_transcripts = df.loc[df['codeword_category'] == 'predesigned_gene'].copy()
+        hq_transcripts['metatranscript_gene'] = True
 
     elif mode == 'cosmx':
         print(f"Mode: {mode}")
@@ -135,38 +127,34 @@ def prepare_transcripts(mytranscripts,
             nofilter = False
 
         df['codeword_category'] = df['target'].apply(is_real_gene)
-        hq_transcripts = df
-        hq_transcripts = hq_transcripts[hq_transcripts['codeword_category'] == 'predesigned_gene']
+        hq_transcripts = df.loc[df['codeword_category'] == 'predesigned_gene'].copy()
 
         num_transcripts = hq_transcripts.shape[0]
         max_transcripts = num_transcripts / transcript_threshold_factor
 
         gene_counts = hq_transcripts['target'].astype('category').value_counts()
         valid_genes = gene_counts[(gene_counts >= min_transcripts) & (gene_counts < max_transcripts)].index
-        if nofilter:
-            valid_genes = gene_counts.index
-
-        filtered_df = hq_transcripts[hq_transcripts['target'].isin(valid_genes)]
-        if nofilter:
-            filtered_df = hq_transcripts
-
-        filtered_df = filtered_df.copy()
-        filtered_df[x_coord] = filtered_df['x_global_px'].astype(np.float32) * 0.18
-        filtered_df[y_coord] = filtered_df['y_global_px'].astype(np.float32) * 0.18
-
-        genes = list(filtered_df['target'].astype('category').unique())
-        sub_transcripts = filtered_df
+        hq_transcripts['metatranscript_gene'] = (
+            True if nofilter else hq_transcripts[gene_name].isin(valid_genes)
+        )
+        hq_transcripts[x_coord] = hq_transcripts['x_global_px'].astype(np.float32) * 0.18
+        hq_transcripts[y_coord] = hq_transcripts['y_global_px'].astype(np.float32) * 0.18
 
     elif mode == 'cosmx_prefiltered':
         print(f"Mode: {mode}")
         gene_name = 'target'
         x_coord = 'x_global_px'
         y_coord = 'y_global_px'
-        sub_transcripts = df
-        genes = list(sub_transcripts['target'].astype('category').unique())
+        hq_transcripts = df.copy()
+        hq_transcripts['metatranscript_gene'] = True
 
     else:
         raise ValueError(f"Unknown mode: {mode}")
+
+    genes = list(
+        hq_transcripts.loc[hq_transcripts['metatranscript_gene'], gene_name]
+        .astype('category').unique()
+    )
 
     prep = {
         'params': {
@@ -178,11 +166,33 @@ def prepare_transcripts(mytranscripts,
         'gene_name': gene_name,
         'x_coord': x_coord,
         'y_coord': y_coord,
-        'filtered_transcripts': sub_transcripts,
+        'transcripts': hq_transcripts,
         'genes': genes
     }
 
     return prep
+
+
+def select_niche_map_transcripts(results, normalize_by_library_size):
+    """Select the same transcript population used to build a niche map."""
+    transcripts = results['transcripts']
+    if normalize_by_library_size:
+        return transcripts
+    return transcripts.loc[transcripts['metatranscript_gene']]
+
+
+def select_workflow_niche_transcripts(workflow):
+    """Select niche-map transcripts, including those in legacy workflows."""
+    results = workflow['results']
+    if 'transcripts' in results:
+        return select_niche_map_transcripts(results, workflow['niche_map_uses_all_transcripts'])
+    if 'normalization_transcripts' in results:
+        warnings.warn(
+            "Legacy workflow does not record whether its niche maps used all transcripts. "
+            "Using filtered_transcripts; this may not match the grid of normalized niche maps.",
+            UserWarning,
+        )
+    return results['filtered_transcripts']
     
 
 import numpy as np
@@ -347,7 +357,11 @@ def ComputeMetatranscripts(mytranscripts,
                                nofilter=nofilter,
                                mode=mode)
     
-    prep['metatranscripts'] = build_metatranscripts(prep['filtered_transcripts'], prep['genes'], 
+    metatranscript_rows = prep['transcripts'].loc[
+        prep['transcripts']['metatranscript_gene'],
+        [prep['gene_name'], prep['x_coord'], prep['y_coord']],
+    ]
+    prep['metatranscripts'] = build_metatranscripts(metatranscript_rows, prep['genes'],
                                             bin_um=bin_um, 
                                             min_points=min_points,
                                             gene_name=prep['gene_name'],

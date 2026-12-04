@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 import ecoton
+from ecoton.compute_metatranscripts import select_workflow_niche_transcripts
 
 
 def parse_args(argv=None):
@@ -60,7 +61,7 @@ def parse_args(argv=None):
         "--cell-col",
         type=str,
         default="cell_id",
-        help="Cell ID column in filtered_transcripts",
+        help="Cell ID column in the transcript table",
     )
     parser.add_argument(
         "--unassigned-token",
@@ -112,18 +113,18 @@ def main(argv=None):
     results = workflow["results"]
     niche_maps = np.asarray(workflow["niche_maps"])
 
-    required_result_keys = ["filtered_transcripts", "x_coord", "y_coord", "gene_name"]
+    required_result_keys = ["x_coord", "y_coord", "gene_name"]
     missing = [k for k in required_result_keys if k not in results]
     if missing:
         raise KeyError(f"workflow['results'] missing required keys: {missing}")
 
-    transcripts = results["filtered_transcripts"]
+    transcripts = select_workflow_niche_transcripts(workflow)
     x_col = results["x_coord"]
     y_col = results["y_coord"]
     gene_col = results["gene_name"]
 
     if args.cell_col not in transcripts.columns:
-        raise KeyError(f"cell column '{args.cell_col}' not found in filtered_transcripts")
+        raise KeyError(f"cell column '{args.cell_col}' not found in the transcript table")
 
     threshold = _coerce_threshold(args.threshold)
     unassigned_tokens = _parse_unassigned_tokens(args.unassigned_token)

@@ -1,10 +1,12 @@
 """Command-line interface for running the Ecoton workflow."""
 
 import argparse
+import csv
 import os
 import pickle
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 try:
@@ -79,6 +81,44 @@ def run_timed(runtime_tracking, step_name, func, *args, **kwargs):
     return out
 
 
+def load_library_size_genes(path):
+    if path.suffix.lower() == ".csv":
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            rows = [row for row in csv.reader(f, strict=True) if row]
+        if not rows:
+            raise ValueError(f"Library-size gene CSV is empty: {path}")
+
+        headers = {"gene", "genes", "gene_name", "gene_symbol"}
+        gene_columns = [i for i, value in enumerate(rows[0]) if value.strip().lower() in headers]
+        if gene_columns:
+            if len(gene_columns) != 1:
+                raise ValueError(f"Library-size gene CSV must have exactly one gene column: {path}")
+            gene_column = gene_columns[0]
+            width = len(rows[0])
+            rows = rows[1:]
+        else:
+            gene_column = 0
+            width = 1
+        if any(len(row) != width for row in rows):
+            raise ValueError(f"Invalid row width in library-size gene CSV: {path}")
+        genes = [row[gene_column].strip() for row in rows]
+    else:
+        with path.open("rb") as f:
+            genes = pickle.load(f)
+        if isinstance(genes, (str, bytes, Mapping)):
+            raise ValueError(f"Library-size gene pickle must contain a list of gene labels: {path}")
+        try:
+            genes = list(genes)
+        except TypeError as exc:
+            raise ValueError(
+                f"Library-size gene pickle must contain a list of gene labels: {path}"
+            ) from exc
+
+    if not genes or any(not isinstance(gene, str) or not gene.strip() for gene in genes):
+        raise ValueError(f"Library-size gene file must contain nonempty gene labels: {path}")
+    return genes
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run Ecoton workflow in script mode.")
     parser.add_argument(
@@ -107,6 +147,20 @@ def parse_args(argv=None):
     parser.add_argument("--bin-size", type=float, default=8.0)
     parser.add_argument("--smoothing-radius", type=float, default=8.0)
     parser.add_argument("--weight-threshold", type=float, default=0.3)
+    parser.add_argument(
+        "--normalize-by-library-size",
+        action="store_true",
+        help="Divide per-bin gene counts by transcript counts before smoothing.",
+    )
+    parser.add_argument(
+        "--library-size-genes",
+        nargs="+",
+        metavar="GENE_OR_FILE",
+        help=(
+            "Gene labels or one .csv/.pkl/.pickle file to restrict the library-size "
+            "denominator. Requires --normalize-by-library-size."
+        ),
+    )
     parser.add_argument("--min-points", "--min_points", dest="min_points", type=int, default=3)
     parser.add_argument(
         "--adaptive_min_points",
@@ -147,7 +201,19 @@ def parse_args(argv=None):
         action="store_true",
         help="Save selected archetypal module plot to output dir.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.library_size_genes is not None and not args.normalize_by_library_size:
+        parser.error("--library-size-genes requires --normalize-by-library-size")
+    if args.library_size_genes is not None:
+        files = [
+            Path(value) for value in args.library_size_genes
+            if Path(value).suffix.lower() in {".csv", ".pkl", ".pickle"}
+        ]
+        if files:
+            if len(args.library_size_genes) != 1:
+                parser.error("--library-size-genes accepts either gene labels or one file, not both")
+            args.library_size_genes = load_library_size_genes(files[0])
+    return args
 
 
 def run_workflow(args):
@@ -156,7 +222,9 @@ def run_workflow(args):
     import pandas as pd
 
     from .analytic_metatranscripts import analytic_null_metatranscripts
-    from .compute_metatranscripts import ComputeMetatranscripts, prepare_transcripts
+    from .compute_metatranscripts import (
+        ComputeMetatranscripts, prepare_transcripts, select_niche_map_transcripts,
+    )
     from .compute_niche_maps import create_niche_maps_by_archetype_all_at_once
     from .plot_colocalization_modules import plot_modules
     from .process_colocalization_graph import ProcessColocalizationGraph
@@ -191,6 +259,7 @@ def run_workflow(args):
             min_points=args.min_points,
             adaptive_min_points=args.adaptive_min_points,
         )
+        del transcripts_df
 
         print("Computing analytic null metatranscripts")
         analytic_response = run_timed(
@@ -222,6 +291,7 @@ def run_workflow(args):
             transcripts_df,
             mode=args.mode,
         )
+        del transcripts_df
 
         analytic_response = None
 
@@ -265,7 +335,7 @@ def run_workflow(args):
             "so analytic graph was not computed in this run."
         )
 
-    transcripts = results["filtered_transcripts"]
+    transcripts = select_niche_map_transcripts(results, args.normalize_by_library_size)
     coords = transcripts[[results["x_coord"], results["y_coord"]]].values.astype(np.float32)
     gene_labels = transcripts[results["gene_name"]].values
     W_df = colocalization_response["W_df"]
@@ -304,6 +374,8 @@ def run_workflow(args):
         weight_threshold=args.weight_threshold,
         normalization_stats=niche_normalization_stats,
         return_stats=need_niche_stats,
+        normalize_by_library_size=args.normalize_by_library_size,
+        library_size_genes=args.library_size_genes,
     )
     if need_niche_stats:
         niche_maps, niche_normalization_stats_used = niche_map_result
@@ -323,6 +395,7 @@ def run_workflow(args):
         "analytic_response": analytic_response,
         "colocalization_response": colocalization_response,
         "niche_maps": niche_maps,
+        "niche_map_uses_all_transcripts": args.normalize_by_library_size,
         "niche_normalization_stats": niche_normalization_stats_used,
     }
 

@@ -59,6 +59,9 @@ ecoton \
 - `--bin-size` (default: `8.0`)
 - `--smoothing-radius` (default: `8.0`)
 - `--weight-threshold` (default: `0.3`)
+- `--normalize-by-library-size` divides each bin's gene counts by its transcript count before smoothing and z-scoring (disabled by default). For normalized maps, the CLI uses all quality-filtered, predesigned-gene transcripts for both the gene maps and the denominator. Without this flag it uses only transcripts marked `metatranscript_gene`.
+- `--library-size-genes GENE [GENE ...]` or `--library-size-genes genes.csv`/`genes.pkl` restricts the transcript count used as the library-size denominator to those gene labels; requires `--normalize-by-library-size`. CSV files can have one gene per row without a header, or a `gene`, `genes`, `gene_name`, or `gene_symbol` column (other columns are ignored). Pickle files (`.pkl` or `.pickle`) must contain a collection of gene labels; only load trusted pickle files. It does not filter the genes used to construct niche maps. Without this option, all transcripts contribute to the denominator.
+- `--niche-normalization-pkl` loads previously saved niche-map normalization statistics; `--save-niche-normalization-pkl` saves the statistics used in this run. When loading statistics, provide the same library-size normalization flag and gene set used to create them.
 - `--save-module-plot` to save selected module visualization
 
 ### Outputs
@@ -68,3 +71,18 @@ The workflow writes these files into `--output-dir`:
 - `workflow.pkl`
 - `runtime_tracking.pkl`
 - `selected_archetypal_modules.png` (when `--save-module-plot` is set)
+
+`results["transcripts"]` contains one transcript table with its original metadata
+and a boolean `metatranscript_gene` column. Xenium modes retain only predesigned
+transcripts with QV >= 20; MERFISH and CosMx use their existing predesigned-gene
+filters, while `cosmx_prefiltered` uses the input as provided. The flag marks
+the genes that pass the existing metatranscript gene-count filters.
+
+This replaces `filtered_transcripts` and `normalization_transcripts`. To obtain
+the old filtered table, use
+`results["transcripts"].loc[results["transcripts"]["metatranscript_gene"]]`.
+For library-size normalization, use all rows. Keeping all original columns for
+the additional rows can require more memory than the former compact table.
+The CLI records which rows were used for niche maps in
+`workflow["niche_map_uses_all_transcripts"]`; the statistics scripts use this
+to select the matching spatial grid.

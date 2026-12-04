@@ -44,7 +44,40 @@ def _prepare_spatial_grid(coords, bin_size):
     return height, width, flat_pixels
 
 
-def _build_blurred_gene_maps(coords, gene_labels, gene_index, bin_size, smoothing_radius):
+def _normalize_library_size_genes(library_size_genes, normalize_by_library_size):
+    if library_size_genes is None:
+        return None
+    if not normalize_by_library_size:
+        raise ValueError("library_size_genes requires normalize_by_library_size=True.")
+    if isinstance(library_size_genes, (str, bytes)):
+        raise TypeError("library_size_genes must be an iterable of gene labels, not a string.")
+
+    try:
+        genes = np.asarray(list(library_size_genes))
+    except TypeError as exc:
+        raise TypeError("library_size_genes must be an iterable of gene labels.") from exc
+    if genes.ndim != 1:
+        raise ValueError("library_size_genes must be one-dimensional.")
+    if genes.size == 0:
+        raise ValueError("library_size_genes must contain at least one gene.")
+    return genes
+
+
+def _same_library_size_gene_set(left, right):
+    if left is None or right is None:
+        return left is None and right is None
+    return set(np.asarray(left).tolist()) == set(np.asarray(right).tolist())
+
+
+def _build_blurred_gene_maps(
+    coords,
+    gene_labels,
+    gene_index,
+    bin_size,
+    smoothing_radius,
+    normalize_by_library_size=False,
+    library_size_genes=None,
+):
     height, width, flat_pixels = _prepare_spatial_grid(coords, bin_size)
     P = height * width
     G = len(gene_index)
@@ -59,6 +92,22 @@ def _build_blurred_gene_maps(coords, gene_labels, gene_index, bin_size, smoothin
         (np.ones(int(ok.sum()), dtype=np.float32), (flat_pixels[ok], gene_ids[ok])),
         shape=(P, G),
     ).toarray()
+
+    if normalize_by_library_size:
+        if library_size_genes is None:
+            library_size_pixels = flat_pixels
+        else:
+            library_size_mask = np.isin(gene_labels, library_size_genes)
+            library_size_pixels = flat_pixels[library_size_mask]
+        library_sizes = np.bincount(library_size_pixels, minlength=P).astype(np.float32, copy=False)
+        normalized_pixel_gene = np.zeros_like(pixel_gene)
+        np.divide(
+            pixel_gene,
+            library_sizes[:, np.newaxis],
+            out=normalized_pixel_gene,
+            where=library_sizes[:, np.newaxis] > 0,
+        )
+        pixel_gene = normalized_pixel_gene
 
     gene_maps = pixel_gene.reshape(height, width, G)
     sigma_pixels = smoothing_radius / bin_size
@@ -95,6 +144,8 @@ def _build_normalization_stats_dict(
     selected_genes,
     n_slices=None,
     n_pooled_pixels=None,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
     return {
         "genes_use": np.asarray(genes_use),
@@ -105,6 +156,10 @@ def _build_normalization_stats_dict(
         "selected_genes": None if selected_genes is None else np.asarray(selected_genes),
         "n_slices": n_slices,
         "n_pooled_pixels": n_pooled_pixels,
+        "normalize_by_library_size": normalize_by_library_size,
+        "library_size_genes": (
+            None if library_size_genes is None else np.asarray(library_size_genes)
+        ),
     }
 
 
@@ -115,6 +170,8 @@ def _resolve_normalization_context(
     union_driver_genes,
     selected_genes,
     normalization_stats=None,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
     if normalization_stats is None:
         genes_use = _select_genes_for_niche_maps(
@@ -129,6 +186,16 @@ def _resolve_normalization_context(
     missing = [key for key in required if key not in normalization_stats]
     if missing:
         raise ValueError(f"normalization_stats is missing required keys: {missing}")
+    stats_normalize_by_library_size = bool(
+        normalization_stats.get("normalize_by_library_size", False)
+    )
+    if stats_normalize_by_library_size != normalize_by_library_size:
+        raise ValueError(
+            "normalization_stats was computed with a different normalize_by_library_size setting."
+        )
+    stats_library_size_genes = normalization_stats.get("library_size_genes")
+    if not _same_library_size_gene_set(stats_library_size_genes, library_size_genes):
+        raise ValueError("normalization_stats was computed with a different library_size_genes set.")
 
     genes_use = np.asarray(normalization_stats["genes_use"])
     mean_g = np.asarray(normalization_stats["mean_g"], dtype=np.float32)
@@ -182,13 +249,25 @@ def create_niche_maps_by_archetype_all_at_once(
     normalization_stats=None,
     return_stats=False,
     eps=1e-9,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
     """
     Efficient spatial reconstruction:
       - Build binned per-gene maps once (for union of driver genes or all W genes)
+      - Optionally divide each bin's gene counts by its total transcript count
       - Blur all genes at once using a single 3D gaussian_filter
       - Z-score each gene map once
       - Weighted sum for all archetypes via matrix multiply
+
+    Parameters
+    ----------
+    normalize_by_library_size : bool, default False
+        Normalize each bin's per-gene counts by all transcripts in that bin
+        before smoothing and z-scoring.
+    library_size_genes : iterable of gene labels, optional
+        Restrict the library-size denominator to transcripts whose labels are
+        in this set. Requires ``normalize_by_library_size=True``.
 
     Returns
     -------
@@ -201,6 +280,10 @@ def create_niche_maps_by_archetype_all_at_once(
 
     coords = np.asarray(coords)
     gene_labels = np.asarray(gene_labels)
+    library_size_genes = _normalize_library_size_genes(
+        library_size_genes,
+        normalize_by_library_size,
+    )
     if gene_labels.shape[0] != coords.shape[0]:
         raise ValueError("gene_labels must have the same length as coords (N transcripts).")
 
@@ -222,6 +305,8 @@ def create_niche_maps_by_archetype_all_at_once(
         union_driver_genes=union_driver_genes,
         selected_genes=selected_genes,
         normalization_stats=normalization_stats,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
 
     if len(genes_use) == 0:
@@ -237,6 +322,8 @@ def create_niche_maps_by_archetype_all_at_once(
                 selected_genes=selected_genes,
                 n_slices=1,
                 n_pooled_pixels=P,
+                normalize_by_library_size=normalize_by_library_size,
+                library_size_genes=library_size_genes,
             )
             return niche_maps, stats
         return niche_maps
@@ -258,6 +345,8 @@ def create_niche_maps_by_archetype_all_at_once(
                 selected_genes=selected_genes,
                 n_slices=1,
                 n_pooled_pixels=P,
+                normalize_by_library_size=normalize_by_library_size,
+                library_size_genes=library_size_genes,
             )
             return niche_maps, stats
         return niche_maps
@@ -268,6 +357,8 @@ def create_niche_maps_by_archetype_all_at_once(
         gene_index,
         bin_size,
         smoothing_radius,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
 
     # ------------------------------------------------------------------
@@ -293,6 +384,8 @@ def create_niche_maps_by_archetype_all_at_once(
             selected_genes=selected_genes,
             n_slices=1,
             n_pooled_pixels=P,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
         return niche_maps, stats
     return niche_maps
@@ -307,8 +400,19 @@ def compute_niche_map_normalization_stats_across_slices(
     weight_threshold=0.3,
     union_driver_genes=True,
     selected_genes=None,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
-    """Compute reusable pooled gene-wise normalization statistics across slices."""
+    """Compute reusable pooled gene-wise normalization statistics across slices.
+
+    When ``normalize_by_library_size`` is True, per-bin gene counts are divided
+    by the total transcript count in each bin before smoothing and statistics
+    are calculated.
+
+    ``library_size_genes`` optionally restricts the denominator to a common
+    set of transcript labels across slices and requires
+    ``normalize_by_library_size=True``.
+    """
     if not hasattr(W, "index") or not hasattr(W, "columns"):
         raise TypeError("W must be a pandas DataFrame with .index (genes) and .columns (archetypes).")
 
@@ -319,6 +423,10 @@ def compute_niche_map_normalization_stats_across_slices(
 
     coords_list = [np.asarray(coords) for coords in coords_list]
     gene_labels_list = [np.asarray(gene_labels) for gene_labels in gene_labels_list]
+    library_size_genes = _normalize_library_size_genes(
+        library_size_genes,
+        normalize_by_library_size,
+    )
     for slice_idx, (coords, gene_labels) in enumerate(zip(coords_list, gene_labels_list)):
         if gene_labels.shape[0] != coords.shape[0]:
             raise ValueError(
@@ -344,6 +452,8 @@ def compute_niche_map_normalization_stats_across_slices(
             selected_genes=selected_genes,
             n_slices=len(coords_list),
             n_pooled_pixels=pooled_pixels,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
 
     gene_index = W.index.__class__(genes_use)
@@ -358,6 +468,8 @@ def compute_niche_map_normalization_stats_across_slices(
             gene_index,
             bin_size,
             smoothing_radius,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
         blurred64 = blurred.astype(np.float64, copy=False)
         pooled_sum += blurred64.sum(axis=(0, 1))
@@ -377,6 +489,8 @@ def compute_niche_map_normalization_stats_across_slices(
         selected_genes=selected_genes,
         n_slices=len(coords_list),
         n_pooled_pixels=pooled_pixels,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
 
 
@@ -391,6 +505,8 @@ def create_niche_maps_by_archetype_pooled_across_slices(
     selected_genes=None,
     eps=1e-9,
     return_stats=False,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
     """
     Compute per-slice niche maps using a shared gene panel and pooled gene-wise
@@ -407,6 +523,12 @@ def create_niche_maps_by_archetype_pooled_across_slices(
     stats : dict, optional
         Returned when ``return_stats`` is True. Contains the shared genes and
         pooled normalization statistics used for all slices.
+    normalize_by_library_size : bool, default False
+        Normalize each bin's per-gene counts by all transcripts in that bin
+        before smoothing and z-scoring.
+    library_size_genes : iterable of gene labels, optional
+        Restrict the library-size denominator to transcripts whose labels are
+        in this set. Requires ``normalize_by_library_size=True``.
     """
     if not hasattr(W, "index") or not hasattr(W, "columns"):
         raise TypeError("W must be a pandas DataFrame with .index (genes) and .columns (archetypes).")
@@ -438,7 +560,10 @@ def create_niche_maps_by_archetype_pooled_across_slices(
         weight_threshold=weight_threshold,
         union_driver_genes=union_driver_genes,
         selected_genes=selected_genes,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
+    library_size_genes = stats["library_size_genes"]
     genes_use = stats["genes_use"]
 
     if len(genes_use) == 0:
@@ -463,6 +588,8 @@ def create_niche_maps_by_archetype_pooled_across_slices(
             gene_index,
             bin_size,
             smoothing_radius,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
         niche_maps_list.append(_compute_slice_niche_maps(blurred, W_sub, mean_g, std_g, eps))
 
@@ -482,8 +609,19 @@ def compute_niche_map_normalization_stats_across_slices_streaming(
     weight_threshold=0.3,
     union_driver_genes=True,
     selected_genes=None,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
-    """Compute reusable pooled gene-wise normalization statistics from a streaming slice source."""
+    """Compute reusable pooled gene-wise normalization statistics from a streaming slice source.
+
+    When ``normalize_by_library_size`` is True, per-bin gene counts are divided
+    by the total transcript count in each bin before smoothing and statistics
+    are calculated.
+
+    ``library_size_genes`` optionally restricts the denominator to a common
+    set of transcript labels across slices and requires
+    ``normalize_by_library_size=True``.
+    """
     if not hasattr(W, "index") or not hasattr(W, "columns"):
         raise TypeError("W must be a pandas DataFrame with .index (genes) and .columns (archetypes).")
     if not callable(slice_iterator_factory):
@@ -495,6 +633,10 @@ def compute_niche_map_normalization_stats_across_slices_streaming(
         union_driver_genes=union_driver_genes,
         selected_genes=selected_genes,
         normalization_stats=None,
+    )
+    library_size_genes = _normalize_library_size_genes(
+        library_size_genes,
+        normalize_by_library_size,
     )
 
     gene_index = W.index.__class__(genes_use)
@@ -514,6 +656,8 @@ def compute_niche_map_normalization_stats_across_slices_streaming(
                 gene_index,
                 bin_size,
                 smoothing_radius,
+                normalize_by_library_size=normalize_by_library_size,
+                library_size_genes=library_size_genes,
             )
             blurred64 = blurred.astype(np.float64, copy=False)
             pooled_sum += blurred64.sum(axis=(0, 1))
@@ -534,6 +678,8 @@ def compute_niche_map_normalization_stats_across_slices_streaming(
             selected_genes=selected_genes,
             n_slices=slice_count,
             n_pooled_pixels=pooled_pixels,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
 
     mean_g = pooled_sum / max(pooled_pixels, 1)
@@ -549,6 +695,8 @@ def compute_niche_map_normalization_stats_across_slices_streaming(
         selected_genes=selected_genes,
         n_slices=slice_count,
         n_pooled_pixels=pooled_pixels,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
 
 
@@ -563,6 +711,8 @@ def create_niche_maps_by_archetype_pooled_across_slices_streaming(
     eps=1e-9,
     return_stats=False,
     output_callback=None,
+    normalize_by_library_size=False,
+    library_size_genes=None,
 ):
     """
     Compute pooled per-slice niche maps without holding all slice inputs in memory.
@@ -577,6 +727,12 @@ def create_niche_maps_by_archetype_pooled_across_slices_streaming(
     output_callback : callable, optional
         If provided, called as ``output_callback(niche_map, slice_name, slice_idx)``
         during the second pass. When set, niche maps are not stored in memory.
+    normalize_by_library_size : bool, default False
+        Normalize each bin's per-gene counts by all transcripts in that bin
+        before smoothing and z-scoring.
+    library_size_genes : iterable of gene labels, optional
+        Restrict the library-size denominator to transcripts whose labels are
+        in this set. Requires ``normalize_by_library_size=True``.
 
     Returns
     -------
@@ -602,7 +758,10 @@ def create_niche_maps_by_archetype_pooled_across_slices_streaming(
         weight_threshold=weight_threshold,
         union_driver_genes=union_driver_genes,
         selected_genes=selected_genes,
+        normalize_by_library_size=normalize_by_library_size,
+        library_size_genes=library_size_genes,
     )
+    library_size_genes = stats["library_size_genes"]
     genes_use = stats["genes_use"]
 
     gene_index = W.index.__class__(genes_use)
@@ -641,6 +800,8 @@ def create_niche_maps_by_archetype_pooled_across_slices_streaming(
             gene_index,
             bin_size,
             smoothing_radius,
+            normalize_by_library_size=normalize_by_library_size,
+            library_size_genes=library_size_genes,
         )
         niche_map = _compute_slice_niche_maps(blurred, W_sub, mean_g, std_g, eps)
         if output_callback is None:
